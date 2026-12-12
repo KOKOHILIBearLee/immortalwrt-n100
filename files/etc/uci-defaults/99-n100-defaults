@@ -1,0 +1,21 @@
+#!/bin/sh
+# 首启一次性默认值：执行成功后 OpenWrt 会自动删除本脚本
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+# 主机名
+uci -q set system.@system[0].hostname='ImmortalWrt-N100'
+# 时区 Asia/Shanghai
+uci -q set system.@system[0].zonename='Asia/Shanghai'
+uci -q set system.@system[0].timezone='CST-8'
+uci -q commit system
+
+# LuCI 默认简体中文
+uci -q set luci.main.lang='zh_cn'
+uci -q commit luci
+
+# 说明：nikki 与 AdGuard Home 只装不启，避免首次开机就改掉 DNS/路由导致断网。
+# 需要时在 LuCI 里手动开启：
+#   nikki         -> 网络 -> Nikki
+#   AdGuard Home  -> 服务 -> AdGuard Home
+
+exit 0

@@ -1,0 +1,10 @@
+final.config
+immortalwrt-commit.txt
+*.log
+build/
+
+# 本地校验脚手架 / pip 临时目录
+.yc/
+.shcheck/
+.pylibs/
+.pytmp/

@@ -1,0 +1,8 @@
+# 统一按 LF 检出：shell / uci-defaults / workflow 混进 CRLF 会直接导致构建或开机脚本失效
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.gz  binary
+*.img binary
+*.bin binary

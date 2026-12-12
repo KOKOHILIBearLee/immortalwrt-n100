@@ -1,0 +1,230 @@
+name: build-immortalwrt-n100
+
+on:
+  workflow_dispatch:
+    inputs:
+      immortalwrt_ref:
+        description: "ImmortalWrt 分支名或 commit（默认 master）"
+        required: false
+        default: "master"
+      rootfs_size_mb:
+        description: "rootfs 分区 MiB，留空则用 seed.config 里的值（默认 4608）"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SRC_REPO: https://github.com/immortalwrt/immortalwrt.git
+  SRC_REF: ${{ github.event.inputs.immortalwrt_ref || 'master' }}
+  # 留空时由 seed.config 决定分区大小，避免覆盖掉仓库里写死的值
+  ROOTFS_MB: ${{ github.event.inputs.rootfs_size_mb }}
+
+jobs:
+  build:
+    name: x86_64 / N100
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+
+      - name: 释放 runner 磁盘空间
+        run: |
+          set -e
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get -y purge '^dotnet-.*' '^llvm-.*' '^temurin-.*' 2>/dev/null || true
+          sudo swapoff -a || true
+          sudo rm -f /swapfile || true
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          set -e
+          sudo apt-get update
+          # 核心依赖：缺任何一个都必须失败
+          sudo apt-get -y install \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            ecj fastjar flex gawk gettext gcc-multilib g++-multilib git gperf haveged \
+            help2man intltool libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip-full patch \
+            pkgconf python3 python3-pyelftools python3-setuptools qemu-utils rsync \
+            scons squashfs-tools subversion swig texinfo time unzip vim wget xmlto \
+            xxd zlib1g-dev zstd
+          # 可选依赖：装不上不影响主线编译
+          sudo apt-get -y install upx-ucl uglifyjs libfuse2 libfuse2t64 2>/dev/null || true
+
+      - name: 获取 ImmortalWrt 源码
+        run: |
+          set -e
+          if [[ "$SRC_REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "按 commit 取源码: $SRC_REF"
+            mkdir -p immortalwrt && cd immortalwrt && git init -q
+            git remote add origin "$SRC_REPO"
+            git fetch --depth 1 origin "$SRC_REF"
+            git checkout -q FETCH_HEAD
+          else
+            echo "按分支取源码: $SRC_REF"
+            git clone --depth 1 --single-branch --branch "$SRC_REF" "$SRC_REPO" immortalwrt
+            cd immortalwrt
+          fi
+          git log -1 --format='%H%n%ci%n%s' | tee "$GITHUB_WORKSPACE/immortalwrt-commit.txt"
+
+      - name: 注入 nikki 源并更新 feeds
+        run: |
+          set -e
+          cd immortalwrt
+          grep -q 'OpenWrt-nikki' feeds.conf.default || \
+            echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main" >> feeds.conf.default
+          echo "----- feeds.conf.default -----"
+          cat feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          echo "----- nikki feed 内的包 -----"
+          ls -1 package/feeds/nikki 2>/dev/null || true
+
+      - name: 生成 .config
+        run: |
+          set -e
+          cd immortalwrt
+          cp -f "$GITHUB_WORKSPACE/seed.config" .config
+          if [ -n "${ROOTFS_MB}" ]; then
+            echo "用 workflow 输入覆盖分区大小: ${ROOTFS_MB} MiB"
+            sed -i "s|^CONFIG_TARGET_ROOTFS_PARTSIZE=.*|CONFIG_TARGET_ROOTFS_PARTSIZE=${ROOTFS_MB}|" .config
+          else
+            echo "使用 seed.config 里的分区大小"
+          fi
+          # 首启定制文件（hostname / 时区 / LuCI 中文）
+          mkdir -p files
+          cp -a "$GITHUB_WORKSPACE/files/." files/
+          # Windows 检出的文件没有可执行位，必须补上，否则 uci-defaults 不会执行
+          find files -type f -exec chmod 0644 {} \;
+          find files -path '*/uci-defaults/*' -type f -exec chmod 0755 {} \;
+          find files -path '*/init.d/*' -type f -exec chmod 0755 {} \;
+          make defconfig
+          echo "----- 关键选项 -----"
+          grep -E '^(CONFIG_TARGET_x86|CONFIG_TARGET_ROOTFS_(SQUASHFS|PARTSIZE)|CONFIG_GRUB_(EFI_)?IMAGES)' .config || true
+
+      - name: 校验关键包已被选中
+        run: |
+          set -e
+          cd immortalwrt
+          fail=0
+          for s in \
+            CONFIG_TARGET_x86_64=y \
+            CONFIG_TARGET_ROOTFS_SQUASHFS=y \
+            CONFIG_GRUB_IMAGES=y \
+            CONFIG_GRUB_EFI_IMAGES=y \
+            CONFIG_PACKAGE_nikki=y \
+            CONFIG_PACKAGE_luci-app-nikki=y \
+            CONFIG_PACKAGE_mihomo-meta=y \
+            CONFIG_PACKAGE_adguardhome=y \
+            CONFIG_PACKAGE_luci-app-adguardhome=y ; do
+            if grep -qxF "$s" .config; then
+              echo "OK   $s"
+            else
+              echo "::error::缺少 $s"
+              fail=1
+            fi
+          done
+
+          # profile 符号名随上游生成，直接看最终生效的 TARGET_PROFILE/TARGET_BOARD
+          prof="$(sed -n 's/^CONFIG_TARGET_PROFILE="\(.*\)"/\1/p' .config)"
+          board="$(sed -n 's/^CONFIG_TARGET_BOARD="\(.*\)"/\1/p' .config)"
+          sub="$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\(.*\)"/\1/p' .config)"
+          echo "board=${board} subtarget=${sub} profile=${prof}"
+          if [ "$board" = "x86" ] && [ "$sub" = "64" ] && [ -n "$prof" ]; then
+            echo "OK   目标 = ${board}/${sub}，profile = ${prof}"
+          else
+            echo "::error::目标平台不对: board=${board} subtarget=${sub}"
+            fail=1
+          fi
+
+          partsize="$(sed -n 's/^CONFIG_TARGET_ROOTFS_PARTSIZE=//p' .config)"
+          if [ -n "$partsize" ] && [ "$partsize" -ge 300 ] 2>/dev/null; then
+            echo "OK   rootfs 分区 = ${partsize} MiB（overlay 约 $((partsize - 128)) MiB 可用）"
+          else
+            echo "::error::rootfs 分区大小异常: '${partsize}'"
+            fail=1
+          fi
+          exit $fail
+
+      - name: 下载上游源码包
+        run: |
+          cd immortalwrt
+          # 故意不做 dl 缓存：master 频繁升版本，旧 dl 里的同名异 hash 文件
+          # 会直接导致校验失败，重新下载几分钟更可靠。
+          make download -j8 || make download -j1
+          du -sh dl
+
+      - name: 编译固件
+        run: |
+          set -o pipefail
+          cd immortalwrt
+          make -j"$(nproc)" 2>&1 | tee build.log
+          ls -lh bin/targets/x86/64/
+
+      - name: 失败时输出日志尾部
+        if: failure()
+        run: tail -n 150 immortalwrt/build.log || true
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: immortalwrt/build.log
+          retention-days: 7
+
+      - name: 收集产物
+        run: |
+          set -e
+          mkdir -p out
+          # 只收 squashfs 那套：只有它首启会生成 /overlay。
+          # 镜像命名是 <prefix>-squashfs-combined[-efi].img.gz，
+          # 若上游还产了 -ext4-combined，那是整盘 ext4、没有 overlay，必须排除。
+          cp -v immortalwrt/bin/targets/x86/64/*squashfs*combined*.img.gz out/ 2>/dev/null || \
+            cp -v immortalwrt/bin/targets/x86/64/*combined*.img.gz out/ 2>/dev/null || true
+          # 防呆：万一 ext4 版本混进来，删掉
+          rm -f out/*ext4* 2>/dev/null || true
+          cp -v immortalwrt/bin/targets/x86/64/sha256sums out/ 2>/dev/null || true
+          cp -v immortalwrt/bin/targets/x86/64/profiles.json out/ 2>/dev/null || true
+          cp -v immortalwrt-commit.txt out/ 2>/dev/null || true
+          # nikki / adguardhome 的单独包，方便日后免刷机升级
+          find immortalwrt/bin/packages -type f \
+            \( -name '*nikki*.apk' -o -name '*nikki*.ipk' \
+            -o -name 'adguardhome*.apk' -o -name 'adguardhome*.ipk' \
+            -o -name 'mihomo-meta*.apk' -o -name 'mihomo-meta*.ipk' \) \
+            -exec cp -v {} out/ \; 2>/dev/null || true
+          echo "----- 最终产物 -----"
+          ls -lh out
+          # 确保至少有一个固件
+          ls out/*combined*.img.gz >/dev/null 2>&1 || { echo "::error::没有产出 combined 镜像"; exit 1; }
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-n100-${{ github.run_number }}
+          path: out/*
+          retention-days: 30
+          compression-level: 0
+
+      - name: 打 tag 时发布 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true
