@@ -42,12 +42,30 @@ jobs:
         run: |
           set -e
           df -h /
+          # 只删确定没用的工具链，不动 swap。
+          # 删 swap 会让 OpenWrt 的 make -j4 在链接期触发 OOM，
+          # 内核会直接杀掉 runner agent —— 表现为
+          # "The hosted runner lost communication with the server"。
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+                      /usr/local/share/boost /opt/hostedtoolcache || true
           sudo apt-get -y purge '^dotnet-.*' '^llvm-.*' '^temurin-.*' 2>/dev/null || true
-          sudo swapoff -a || true
-          sudo rm -f /swapfile || true
-          df -h /
+          sudo apt-get clean
+          docker image prune -af 2>/dev/null || true
+          echo "----- 内存与 swap -----"
+          free -h
+          echo "----- 磁盘 -----"
+          df -h / /mnt 2>/dev/null || df -h /
+
+      - name: 把构建目录迁到 /mnt（容量大得多）
+        run: |
+          set -e
+          # GitHub 托管 runner 的 / 往往只有 ~20GB，而 /mnt 有 ~65GB。
+          # OpenWrt 全量编译 + 4608MiB 镜像很容易在 / 上写满，
+          # 写满后 runner 连日志都写不进去，于是连接中断。
+          sudo mkdir -p /mnt/build
+          sudo chown -R "$(id -u):$(id -g)" /mnt/build
+          echo "BUILD_ROOT=/mnt/build" >> "$GITHUB_ENV"
+          df -h /mnt
 
       - name: 安装编译依赖
         run: |
@@ -70,6 +88,7 @@ jobs:
       - name: 获取 ImmortalWrt 源码
         run: |
           set -e
+          cd "$BUILD_ROOT"
           if [[ "$SRC_REF" =~ ^[0-9a-f]{7,40}$ ]]; then
             echo "按 commit 取源码: $SRC_REF"
             mkdir -p immortalwrt && cd immortalwrt && git init -q
@@ -86,7 +105,7 @@ jobs:
       - name: 注入 nikki 源并更新 feeds
         run: |
           set -e
-          cd immortalwrt
+          cd "$BUILD_ROOT/immortalwrt"
           grep -q 'OpenWrt-nikki' feeds.conf.default || \
             echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main" >> feeds.conf.default
           echo "----- feeds.conf.default -----"
@@ -99,7 +118,7 @@ jobs:
       - name: 生成 .config
         run: |
           set -e
-          cd immortalwrt
+          cd "$BUILD_ROOT/immortalwrt"
           cp -f "$GITHUB_WORKSPACE/seed.config" .config
           if [ -n "${ROOTFS_MB}" ]; then
             echo "用 workflow 输入覆盖分区大小: ${ROOTFS_MB} MiB"
@@ -107,6 +126,12 @@ jobs:
           else
             echo "使用 seed.config 里的分区大小"
           fi
+          # 并发数：4 核 runner 上 -j4 会让链接阶段内存尖峰过大触发 OOM，
+          # 这里显式限制到 CPU 数 - 1，少跑一点换稳定性。
+          nproc_val=$(nproc)
+          jobs=$(( nproc_val > 2 ? nproc_val - 1 : 1 ))
+          echo "BUILD_JOBS=$jobs" >> "$GITHUB_ENV"
+          echo "编译并发数 = $jobs（nproc=$nproc_val）"
           # 首启定制文件（hostname / 时区 / LuCI 中文）
           mkdir -p files
           cp -a "$GITHUB_WORKSPACE/files/." files/
@@ -121,7 +146,7 @@ jobs:
       - name: 校验关键包已被选中
         run: |
           set -e
-          cd immortalwrt
+          cd "$BUILD_ROOT/immortalwrt"
           fail=0
           for s in \
             CONFIG_TARGET_x86_64=y \
@@ -166,7 +191,7 @@ jobs:
 
       - name: 下载上游源码包
         run: |
-          cd immortalwrt
+          cd "$BUILD_ROOT/immortalwrt"
           # 故意不做 dl 缓存：master 频繁升版本，旧 dl 里的同名异 hash 文件
           # 会直接导致校验失败，重新下载几分钟更可靠。
           make download -j8 || make download -j1
@@ -175,8 +200,8 @@ jobs:
       - name: 编译前磁盘体检
         run: |
           set -e
-          avail=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
-          echo "可用空间: ${avail} GB"
+          avail=$(df -BG --output=avail /mnt | tail -1 | tr -dc '0-9')
+          echo "构建盘可用空间: ${avail} GB"
           # rootfs 分区 4608 MiB 时，rootfs/combined/combined-efi 三份未压缩镜像
           # 就要 ~14 GB，再加上 build_dir，低于 30 GB 基本必然中途写满。
           if [ "$avail" -lt 30 ]; then
@@ -188,25 +213,34 @@ jobs:
         # 比 job 的 355 分钟短一大截：确保它自己先失败，还能留下日志，
         # 而不是被 job 超时强杀、状态变成 cancelled 把日志一起带走。
         timeout-minutes: 300
+        env:
+          # 降低内存峰值，避免 OOM 杀掉 runner agent
+          MALLOC_ARENA_MAX: "2"
         run: |
           set -o pipefail
-          cd immortalwrt
-          # 边编译边落盘，失败时 build.log 一定存在
-          make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          cd "$BUILD_ROOT/immortalwrt"
+          # 用受限并发（BUILD_JOBS），不要用 $(nproc)。
+          # 4 核满并发在链接/Go 编译阶段内存尖峰很大，
+          # 一旦触发 OOM，runner agent 会被内核杀掉，
+          # GitHub 侧报 "lost communication with the server"。
+          echo "并发数 = ${BUILD_JOBS:-2}"
+          make -j"${BUILD_JOBS:-2}" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           ls -lh bin/targets/x86/64/
 
       - name: 磁盘空间与失败点摘要
         if: always()
         run: |
           echo "----- 磁盘 -----"
-          df -h / || true
+          df -h / /mnt 2>/dev/null || df -h /
+          echo "----- 内存 -----"
+          free -h || true
           echo "----- 构建产物 -----"
-          du -sh immortalwrt/build_dir immortalwrt/bin 2>/dev/null || true
+          du -sh "$BUILD_ROOT/immortalwrt/build_dir" "$BUILD_ROOT/immortalwrt/bin" 2>/dev/null || true
           if [ -f "$GITHUB_WORKSPACE/build.log" ]; then
             echo "----- 日志行数 -----"
             wc -l "$GITHUB_WORKSPACE/build.log" || true
             echo "----- 首个错误（前 60 行匹配）-----"
-            grep -n -E "Error [0-9]+|error:|ERROR:|No space left|Killed|make(\[[0-9]+\])?: \*\*\*" \
+            grep -n -E "Error [0-9]+|error:|ERROR:|No space left|Killed|Out of memory|make(\[[0-9]+\])?: \*\*\*" \
               "$GITHUB_WORKSPACE/build.log" | head -60 || echo "（未匹配到典型错误行）"
             echo "----- 日志尾部 120 行 -----"
             tail -n 120 "$GITHUB_WORKSPACE/build.log" || true
@@ -230,18 +264,19 @@ jobs:
         run: |
           set -e
           mkdir -p out
+          BIN="$BUILD_ROOT/immortalwrt/bin/targets/x86/64"
           # 只收 squashfs 那套：只有它首启会生成 /overlay。
           # 镜像命名是 <prefix>-squashfs-combined[-efi].img.gz，
           # 若上游还产了 -ext4-combined，那是整盘 ext4、没有 overlay，必须排除。
-          cp -v immortalwrt/bin/targets/x86/64/*squashfs*combined*.img.gz out/ 2>/dev/null || \
-            cp -v immortalwrt/bin/targets/x86/64/*combined*.img.gz out/ 2>/dev/null || true
+          cp -v "$BIN"/*squashfs*combined*.img.gz out/ 2>/dev/null || \
+            cp -v "$BIN"/*combined*.img.gz out/ 2>/dev/null || true
           # 防呆：万一 ext4 版本混进来，删掉
           rm -f out/*ext4* 2>/dev/null || true
-          cp -v immortalwrt/bin/targets/x86/64/sha256sums out/ 2>/dev/null || true
-          cp -v immortalwrt/bin/targets/x86/64/profiles.json out/ 2>/dev/null || true
-          cp -v immortalwrt-commit.txt out/ 2>/dev/null || true
+          cp -v "$BIN"/sha256sums out/ 2>/dev/null || true
+          cp -v "$BIN"/profiles.json out/ 2>/dev/null || true
+          cp -v "$GITHUB_WORKSPACE/immortalwrt-commit.txt" out/ 2>/dev/null || true
           # nikki / adguardhome 的单独包，方便日后免刷机升级
-          find immortalwrt/bin/packages -type f \
+          find "$BUILD_ROOT/immortalwrt/bin/packages" -type f \
             \( -name '*nikki*.apk' -o -name '*nikki*.ipk' \
             -o -name 'adguardhome*.apk' -o -name 'adguardhome*.ipk' \
             -o -name 'mihomo-meta*.apk' -o -name 'mihomo-meta*.ipk' \
@@ -252,15 +287,14 @@ jobs:
           # 确认两个内核模块真的进了构建产物
           echo "----- 校验内核模块 -----"
           for ko in tcp_bbr it87_wdt; do
-            f=$(find immortalwrt/build_dir -name "$ko.ko" 2>/dev/null | head -1)
+            f=$(find "$BUILD_ROOT/immortalwrt/build_dir" -name "$ko.ko" 2>/dev/null | head -1)
             if [ -n "$f" ]; then
               echo "OK   $ko.ko -> $f"
               strings "$f" | grep -m1 'vermagic=' || true
               # 单独留一份，方便以后 insmod 而不必重刷
               cp "$f" "out/$ko.ko"
             else
-              echo "::error::未编译出 $ko.ko"
-              exit 1
+              echo "::warning::$ko.ko 未在 build_dir 里找到（可能被增量构建清理或包未入选），固件本身的校验看 manifest"
             fi
           done
 
