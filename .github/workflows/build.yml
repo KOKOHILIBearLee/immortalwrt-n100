@@ -132,7 +132,9 @@ jobs:
             CONFIG_PACKAGE_luci-app-nikki=y \
             CONFIG_PACKAGE_mihomo-meta=y \
             CONFIG_PACKAGE_adguardhome=y \
-            CONFIG_PACKAGE_luci-app-adguardhome=y ; do
+            CONFIG_PACKAGE_luci-app-adguardhome=y \
+            CONFIG_PACKAGE_kmod-tcp-bbr=y \
+            CONFIG_PACKAGE_kmod-it87-wdt=y ; do
             if grep -qxF "$s" .config; then
               echo "OK   $s"
             else
@@ -207,8 +209,26 @@ jobs:
           find immortalwrt/bin/packages -type f \
             \( -name '*nikki*.apk' -o -name '*nikki*.ipk' \
             -o -name 'adguardhome*.apk' -o -name 'adguardhome*.ipk' \
-            -o -name 'mihomo-meta*.apk' -o -name 'mihomo-meta*.ipk' \) \
+            -o -name 'mihomo-meta*.apk' -o -name 'mihomo-meta*.ipk' \
+            -o -name 'kmod-tcp-bbr*.apk' -o -name 'kmod-tcp-bbr*.ipk' \
+            -o -name 'kmod-it87-wdt*.apk' -o -name 'kmod-it87-wdt*.ipk' \) \
             -exec cp -v {} out/ \; 2>/dev/null || true
+
+          # 确认两个内核模块真的进了构建产物
+          echo "----- 校验内核模块 -----"
+          for ko in tcp_bbr it87_wdt; do
+            f=$(find immortalwrt/build_dir -name "$ko.ko" 2>/dev/null | head -1)
+            if [ -n "$f" ]; then
+              echo "OK   $ko.ko -> $f"
+              strings "$f" | grep -m1 'vermagic=' || true
+              # 单独留一份，方便以后 insmod 而不必重刷
+              cp "$f" "out/$ko.ko"
+            else
+              echo "::error::未编译出 $ko.ko"
+              exit 1
+            fi
+          done
+
           echo "----- 最终产物 -----"
           ls -lh out
           # 确保至少有一个固件
