@@ -172,24 +172,59 @@ jobs:
           make download -j8 || make download -j1
           du -sh dl
 
+      - name: 编译前磁盘体检
+        run: |
+          set -e
+          avail=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "可用空间: ${avail} GB"
+          # rootfs 分区 4608 MiB 时，rootfs/combined/combined-efi 三份未压缩镜像
+          # 就要 ~14 GB，再加上 build_dir，低于 30 GB 基本必然中途写满。
+          if [ "$avail" -lt 30 ]; then
+            echo "::error::磁盘只剩 ${avail} GB，编译到镜像阶段会被写满。请调小 rootfs_size_mb 或先清理。"
+            exit 1
+          fi
+
       - name: 编译固件
+        # 比 job 的 355 分钟短一大截：确保它自己先失败，还能留下日志，
+        # 而不是被 job 超时强杀、状态变成 cancelled 把日志一起带走。
+        timeout-minutes: 300
         run: |
           set -o pipefail
           cd immortalwrt
-          make -j"$(nproc)" 2>&1 | tee build.log
+          # 边编译边落盘，失败时 build.log 一定存在
+          make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           ls -lh bin/targets/x86/64/
 
-      - name: 失败时输出日志尾部
-        if: failure()
-        run: tail -n 150 immortalwrt/build.log || true
+      - name: 磁盘空间与失败点摘要
+        if: always()
+        run: |
+          echo "----- 磁盘 -----"
+          df -h / || true
+          echo "----- 构建产物 -----"
+          du -sh immortalwrt/build_dir immortalwrt/bin 2>/dev/null || true
+          if [ -f "$GITHUB_WORKSPACE/build.log" ]; then
+            echo "----- 日志行数 -----"
+            wc -l "$GITHUB_WORKSPACE/build.log" || true
+            echo "----- 首个错误（前 60 行匹配）-----"
+            grep -n -E "Error [0-9]+|error:|ERROR:|No space left|Killed|make(\[[0-9]+\])?: \*\*\*" \
+              "$GITHUB_WORKSPACE/build.log" | head -60 || echo "（未匹配到典型错误行）"
+            echo "----- 日志尾部 120 行 -----"
+            tail -n 120 "$GITHUB_WORKSPACE/build.log" || true
+          else
+            echo "::error::build.log 不存在，make 可能根本没启动"
+          fi
 
-      - name: 失败时上传日志
-        if: failure()
+      - name: 上传构建日志
+        # 关键：用 always() 而不是 failure()。
+        # runner 被掐 / job 超时 / 取消时状态是 cancelled，failure() 不成立，
+        # 旧写法会直接跳过这一步，导致日志彻底丢失。
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log-${{ github.run_number }}
-          path: immortalwrt/build.log
-          retention-days: 7
+          path: build.log
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: 收集产物
         run: |
